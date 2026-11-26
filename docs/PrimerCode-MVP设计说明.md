@@ -113,6 +113,87 @@ index.ts
           → tools.ts
 ```
 
+### 4.1 请求流转：谁调用谁
+
+这张图描述一次用户请求在 MVP 中经过的主要模块：
+
+```text
+┌────────────┐
+│    用户     │
+└─────┬──────┘
+      │ 输入自然语言
+      ▼
+┌────────────┐
+│  CLI 层     │  src/cli.ts
+└─────┬──────┘
+      │ agent.run(userInput)
+      ▼
+┌────────────┐
+│ Agent 主循环 │  src/agent.ts
+└─────┬──────┘
+      │ 请求模型
+      ▼
+┌────────────┐
+│ Provider    │  src/provider.ts
+│ Claude API  │
+└─────┬──────┘
+      │ 返回文本或 tool_use
+      ▼
+┌─────────────────────┐
+│ Agent 判断响应类型   │
+└─────┬───────────────┘
+      │
+      ├── 文本响应
+      │      ▼
+      │  输出到 CLI
+      │
+      └── 工具调用
+             ▼
+      ┌──────────────┐
+      │ Permission    │
+      │ 权限判断      │
+      └──────┬───────┘
+             │
+       ┌─────┴─────┐
+       │           │
+     拒绝          允许
+       │           │
+       ▼           ▼
+  tool_result   执行 Tool
+  is_error      src/tools.ts
+                       │
+                       ▼
+                工具执行结果
+                       │
+                       ▼
+                返回给 Agent
+                       │
+                       ▼
+                再次请求模型
+```
+
+请求流转的核心关系是：
+
+```text
+CLI
+ → Agent
+   → Provider
+     → Agent
+       → Permission
+         → Tool
+           → Agent
+             → Provider
+```
+
+其中：
+
+- CLI 负责接收输入和展示结果；
+- Agent 负责调度模型请求和工具循环；
+- Provider 负责连接 Claude API；
+- Permission 负责在危险操作执行前等待用户决定；
+- Tool 负责真正访问文件系统或执行 Shell；
+- 工具结果返回 Agent 后，会再次进入模型请求流程。
+
 ## 5. 项目目录结构
 
 ```text

@@ -1,17 +1,60 @@
 import Anthropic from "@anthropic-ai/sdk"
+import { Context, Effect, Stream } from "effect"
 import type { Config } from "./config"
+import type { AgentError } from "./errors"
 import type { Logger } from "./logger"
 import type { PermissionService } from "./permissions"
+import type { ModelProvider } from "./provider"
 import type { SessionFile, SessionStore } from "./storage"
-import { executeTool, type ToolContext } from "./tools"
-import { ClaudeProvider } from "./provider"
+import { executeTool, type ToolContext, type ToolExecutionResult } from "./tools"
+
+export type AgentCompletionReason = "end_turn" | "stop_sequence"
+
+export type AgentEvent =
+  | { readonly _tag: "StepStarted"; readonly step: number }
+  | { readonly _tag: "TextDelta"; readonly text: string }
+  | { readonly _tag: "ToolCall"; readonly id: string; readonly name: string; readonly input: unknown }
+  | {
+      readonly _tag: "ToolResult"
+      readonly id: string
+      readonly name: string
+      readonly output: string
+      readonly isError: boolean
+    }
+  | { readonly _tag: "Completed"; readonly stopReason: AgentCompletionReason }
+  | { readonly _tag: "Paused"; readonly reason: "pause_turn" }
+  | { readonly _tag: "Cancelled" }
+  | { readonly _tag: "Error"; readonly error: AgentError }
+
+export type ToolExecutor = (
+  name: string,
+  input: unknown,
+  context: ToolContext,
+) => Promise<ToolExecutionResult>
+
+export type AgentDependencies = {
+  readonly config: Config
+  readonly provider: ModelProvider
+  readonly store: Pick<SessionStore, "save">
+  readonly permissions: Pick<PermissionService, "confirm">
+  readonly logger: Logger
+  readonly session: SessionFile
+  readonly executeTool: ToolExecutor
+}
+
+export type AgentServiceShape = {
+  readonly turn: (input: string) => Stream.Stream<AgentEvent, AgentError>
+  readonly cancel: () => Effect.Effect<void>
+}
+
+export class AgentService extends Context.Service<AgentService, AgentServiceShape>()("primercode/AgentService") {}
 
 export class Agent {
   private controller: AbortController | undefined
 
   constructor(
     private readonly config: Config,
-    private readonly provider: ClaudeProvider,
+    private readonly provider: ModelProvider,
     private readonly store: SessionStore,
     private readonly permissions: PermissionService,
     private readonly logger: Logger,

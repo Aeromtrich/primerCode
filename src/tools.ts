@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { access, lstat, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import Anthropic from "@anthropic-ai/sdk"
-import { Schema } from "effect"
+import { Predicate, Schema } from "effect"
 import type { Logger } from "./logger"
 import { PermissionService } from "./permissions"
 import { PermissionDenied, ToolExecutionError, ToolInputError, type ToolFailure } from "./errors"
@@ -19,6 +19,10 @@ export type ToolExecutionResult = {
   isError: boolean
   error?: ToolFailure
 }
+
+const SANDBOX_DISCLAIMER = "shell execution is not sandboxed; user approval is the only control point"
+const READ_LIMIT = 120_000
+const READ_TRUNCATION_MARKER = `\n[output truncated — content beyond the ${READ_LIMIT}-character limit was omitted]`
 
 const ReadFileInputSchema = Schema.Struct({
   path: Schema.NonEmptyString,
@@ -114,7 +118,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "run_command",
     description:
-      "Run a shell command in the project root. Every command requires user approval; dangerous commands are marked high risk. Returns stdout, stderr, exit code, and timeout status.",
+      "Run a shell command in the project root. Every command requires user approval; dangerous commands are marked high risk. Shell execution is not sandboxed; user approval is the only control point. Returns stdout, stderr, exit code, and timeout status.",
     input_schema: {
       type: "object",
       properties: {
@@ -200,12 +204,13 @@ async function readFileTool(input: unknown, context: ToolContext): Promise<ToolE
   if (start > lines.length || (requestedEnd !== undefined && end > lines.length)) {
     throw new ToolInputError({ code: "invalid_line_range", message: `Invalid line range for ${value.path}` })
   }
+  const formatted = lines
+    .slice(start - 1, end)
+    .map((line, index) => `${start + index}: ${line}`)
+    .join("\n")
+  const bounded = formatted.slice(0, READ_LIMIT)
   return {
-    output: lines
-      .slice(start - 1, end)
-      .map((line, index) => `${start + index}: ${line}`)
-      .join("\n")
-      .slice(0, 120_000),
+    output: bounded.length < formatted.length ? `${bounded}${READ_TRUNCATION_MARKER}` : bounded,
     isError: false,
   }
 }
@@ -307,7 +312,7 @@ async function runCommandTool(input: unknown, context: ToolContext): Promise<Too
     throw new ToolInputError({ code: "invalid_timeout", message: "timeout_ms must be between 1 and 120000" })
   }
   const risk = isDangerousShell(value.command) ? "HIGH-RISK" : "normal"
-  const approved = await context.permissions.confirm("shell", `${risk}: ${value.command}`)
+  const approved = await context.permissions.confirm("shell", `${risk}: ${value.command} — ${SANDBOX_DISCLAIMER}`)
   if (!approved) throw new PermissionDenied({ message: "User rejected the shell command." })
 
   const startedAt = Date.now()
@@ -384,33 +389,46 @@ async function spawnShell(command: string, cwd: string, timeout: number, signal?
     let timedOut = false
     let cancelled = false
     let settled = false
+    let killTimer: NodeJS.Timeout | undefined
     const append = (target: string[], chunk: Buffer) => {
       if (size >= 100_000) {
         outputTruncated = true
         return
       }
       const remaining = 100_000 - size
-      const text = chunk.toString("utf8").slice(0, remaining)
+      const text = chunk.toString("utf8")
+      if (text.length > remaining) {
+        outputTruncated = true
+        target.push(text.slice(0, remaining))
+        size = 100_000
+        return
+      }
       target.push(text)
       size += text.length
-      if (text.length < chunk.byteLength) outputTruncated = true
     }
     const finish = (result: ShellResult) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (killTimer !== undefined) clearTimeout(killTimer)
       signal?.removeEventListener("abort", onAbort)
       resolve(result)
+    }
+    const escalate = () => {
+      killTimer = undefined
+      if (!settled) child.kill("SIGKILL")
     }
     const onAbort = () => {
       cancelled = true
       child.kill("SIGTERM")
+      if (killTimer === undefined) killTimer = setTimeout(escalate, 500)
     }
     child.stdout.on("data", (chunk: Buffer) => append(stdoutChunks, chunk))
     child.stderr.on("data", (chunk: Buffer) => append(stderrChunks, chunk))
     const timer = setTimeout(() => {
       timedOut = true
       child.kill("SIGTERM")
+      killTimer = setTimeout(escalate, 500)
     }, timeout)
     child.once("error", (error) => {
       finish({
@@ -492,7 +510,7 @@ function decodeInput<S extends Schema.ConstraintDecoder<unknown>>(
   keys: readonly string[],
   toolName: string,
 ): S["Type"] {
-  if (!isRecord(input)) {
+  if (!Predicate.isObject(input)) {
     throw new ToolInputError({ code: "invalid_input", message: `${toolName} input must be an object` })
   }
   const unknownKeys = Object.keys(input).filter((key) => !keys.includes(key))
@@ -553,12 +571,8 @@ function toToolResult(failure: ToolFailure, details?: Record<string, unknown>): 
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null
-}
-
 function nodeErrorCode(error: unknown): string | undefined {
-  if (!isRecord(error)) return undefined
+  if (!Predicate.isObject(error)) return undefined
   const code = error.code
   return typeof code === "string" ? code : undefined
 }

@@ -7,6 +7,7 @@ import { PermissionService } from "../src/permissions"
 import { executeTool, isDangerousShell, resolveInsideRoot, TOOL_DEFINITIONS, type ToolContext } from "../src/tools"
 
 const temporaryDirectories: string[] = []
+const SANDBOX_DISCLAIMER = "shell execution is not sandboxed; user approval is the only control point"
 const logger: Logger = {
   debug: async () => {},
   info: async () => {},
@@ -130,7 +131,7 @@ describe("project tools", () => {
     expect(invalidUtf8.isError).toBe(true)
   })
 
-  test("keeps read output within the 120 KB limit", async () => {
+  test("keeps read output within the 120 KB limit and marks truncation", async () => {
     const root = await createTemporaryDirectory()
     await writeFile(path.join(root, "long.txt"), "x".repeat(130_000), "utf8")
     const context = await createContext(root, "yes")
@@ -138,7 +139,9 @@ describe("project tools", () => {
     const result = await executeTool("read_file", { path: "long.txt" }, context)
 
     expect(result.isError).toBe(false)
-    expect(result.output.length).toBe(120_000)
+    expect(result.output).toMatch(/^1: x+\n\[output truncated[^\n]*\]$/)
+    expect(result.output.split("\n[output truncated")[0]!.length).toBeLessThanOrEqual(120_000)
+    expect(result.output.length).toBeLessThan(120_100)
   })
 
   test("rejects traversal and symlinks that resolve outside the project root", async () => {
@@ -308,7 +311,7 @@ describe("project tools", () => {
 
     expect(result.isError).toBe(true)
     expect(JSON.parse(result.output).error.code).toBe("permission_denied")
-    expect(details).toEqual(["normal: touch should-not-exist"])
+    expect(details).toEqual([`normal: touch should-not-exist — ${SANDBOX_DISCLAIMER}`])
     await expect(readFile(path.join(root, "should-not-exist"), "utf8")).rejects.toThrow()
   })
 
@@ -329,7 +332,7 @@ describe("project tools", () => {
     const result = await executeTool("run_command", { command: "rm -rf important" }, context)
 
     expect(result.isError).toBe(true)
-    expect(details).toEqual(["HIGH-RISK: rm -rf important"])
+    expect(details).toEqual([`HIGH-RISK: rm -rf important — ${SANDBOX_DISCLAIMER}`])
     expect(isDangerousShell("rm -rf important")).toBe(true)
   })
 
@@ -351,7 +354,7 @@ describe("project tools", () => {
 
     expect(result.isError).toBe(true)
     expect(JSON.parse(result.output).error.code).toBe("permission_denied")
-    expect(details).toEqual(["HIGH-RISK: curl https://example.test"])
+    expect(details).toEqual([`HIGH-RISK: curl https://example.test — ${SANDBOX_DISCLAIMER}`])
   })
 
   test("denies shell execution when no confirmer is configured", async () => {
@@ -478,6 +481,40 @@ describe("project tools", () => {
     expect(payload.outputTruncated).toBe(true)
     expect(payload.stdout.length).toBe(100000)
     expect(payload.stderr).toBe("")
+  })
+
+  test("does not mark multibyte output as truncated when nothing was dropped", async () => {
+    const root = await createTemporaryDirectory()
+    const context = await createContext(root, "yes")
+
+    const result = await executeTool(
+      "run_command",
+      { command: "printf '漢字テスト'" },
+      context,
+    )
+    const payload = JSON.parse(result.output)
+
+    expect(result.isError).toBe(false)
+    expect(payload.outputTruncated).toBe(false)
+    expect(payload.stdout).toBe("漢字テスト")
+    expect(payload.stderr).toBe("")
+  })
+
+  test("escalates to SIGKILL when a timed-out command traps SIGTERM", async () => {
+    const root = await createTemporaryDirectory()
+    const context = await createContext(root, "yes")
+
+    const result = await executeTool(
+      "run_command",
+      { command: "trap '' TERM; sleep 1 & wait $!", timeout_ms: 100 },
+      context,
+    )
+    const payload = JSON.parse(result.output)
+
+    expect(result.isError).toBe(true)
+    expect(payload.error.code).toBe("command_timeout")
+    expect(payload.timedOut).toBe(true)
+    expect(payload.exitCode).toBeNull()
   })
 
   test("runs commands from the project root", async () => {

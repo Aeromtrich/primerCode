@@ -71,6 +71,7 @@ function systemPrompt(root: string): string {
     "Use read_file and search_code before editing. Use write_file for complete file replacements.",
     "Use list_directory to inspect directories. Use run_command for tests, builds, and inspection.",
     "Every write_file and run_command call requires user approval. Do not claim that a command or edit succeeded unless its tool result says it succeeded.",
+    "Shell execution is not a complete sandbox: run_command does not provide OS-level isolation, and permission approval is the control point, not a security boundary.",
     "Keep changes focused. If a tool fails, explain the failure and try a safe alternative.",
     "When you finish, summarize what changed and what verification was run.",
   ].join("\n")

@@ -1,6 +1,6 @@
 # Establish Effect Agent contracts and Provider adapter
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: none
 Spec: ../spec.md
@@ -30,5 +30,15 @@ Create the small, typed boundary that lets the Agent orchestration use Effect wi
 ## Testing
 
 Test the public types through a minimal fake Provider and compile-time usage. Do not test Effect internals or concrete class layout.
+
+## Answer
+
+Merged implementation commit `8949bff7c25264bce65e371babacaccd9a789beb` into `agent-core-tools-integration` as merge commit `b3e0821`. The implementation defines normalized `AgentEvent` contracts, an injectable `ModelProvider` and tool/dependency boundary, and the Effect `AgentService` stream/cancellation shape. Tool execution now accepts the narrow permission interface while retaining structured failures and the `run_command` contract.
+
+Verification:
+
+- `bun run typecheck` — passed.
+- `bun test test/agent-contracts.test.ts test/tools.test.ts` — 7 passed.
+- `bun test` — 8 passed.
 
 ## Comments

@@ -17,3 +17,7 @@ This map tracks the local ticket graph for the Agent core and project tools MVP.
 ## Frontier
 
 The initial frontier is ticket 01. A ticket is available when its `Status:` is not `claimed` or `resolved` and every ticket in its `Blocked by:` line is `resolved`.
+
+## Decisions-so-far
+
+- Ticket 01 resolved at merge tip `b3e0821`; the Agent/Effect contracts and fake-provider seam are available to ticket 02. See [01-agent-contracts.md](./issues/01-agent-contracts.md).

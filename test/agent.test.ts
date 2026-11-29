@@ -51,6 +51,45 @@ describe("Agent turn", () => {
     expect(savedMessages[1]).toEqual(session.messages)
   })
 
+  test("completes a single typed tool call before continuing", async () => {
+    const toolResponse = message([
+      { type: "tool_use", id: "tool-single", name: "read_file", input: { path: "one.txt" }, caller: { type: "direct" } },
+    ], "tool_use")
+    const finalResponse = message([{ type: "text", text: "Read one file.", citations: null }], "end_turn")
+    const requests: Anthropic.MessageParam[][] = []
+    const session = createSession()
+    const provider: ModelProvider = {
+      async stream(messages, onText) {
+        requests.push(messages.map((entry) => ({ ...entry })))
+        const response = requests.length === 1 ? toolResponse : finalResponse
+        for (const block of response.content) {
+          if (block.type === "text") onText(block.text)
+        }
+        return response
+      },
+    }
+    const agent = new Agent(createDependencies(session, provider, async (name, input) => {
+      expect(name).toBe("read_file")
+      expect(input).toEqual({ path: "one.txt" })
+      return { output: "one", isError: false }
+    }))
+
+    const events = await collect(agent.turn("read one"))
+
+    expect(events).toEqual<AgentEvent[]>([
+      { _tag: "StepStarted", step: 1 },
+      { _tag: "ToolCall", id: "tool-single", name: "read_file", input: { path: "one.txt" } },
+      { _tag: "ToolResult", id: "tool-single", name: "read_file", output: "one", isError: false },
+      { _tag: "StepStarted", step: 2 },
+      { _tag: "TextDelta", text: "Read one file." },
+      { _tag: "Completed", stopReason: "end_turn" },
+    ])
+    expect(requests[1]?.[2]).toEqual({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "tool-single", content: "one" }],
+    })
+  })
+
   test("executes tool calls serially and sends all results in one user message", async () => {
     const firstResponse = message(
       [
@@ -118,6 +157,67 @@ describe("Agent turn", () => {
       },
       { role: "assistant", content: finalResponse.content },
     ])
+  })
+
+  test("continues through multiple tool rounds before completing", async () => {
+    const firstResponse = message([
+      { type: "tool_use", id: "tool-round-1", name: "read_file", input: { path: "one.txt" }, caller: { type: "direct" } },
+    ], "tool_use")
+    const secondResponse = message([
+      { type: "tool_use", id: "tool-round-2", name: "read_file", input: { path: "two.txt" }, caller: { type: "direct" } },
+    ], "tool_use")
+    const finalResponse = message([{ type: "text", text: "Both files read.", citations: null }], "stop_sequence")
+    const requests: Anthropic.MessageParam[][] = []
+    const executionOrder: string[] = []
+    const session = createSession()
+    const provider: ModelProvider = {
+      async stream(messages, onText) {
+        requests.push(messages.map((entry) => ({ ...entry })))
+        const response = [firstResponse, secondResponse, finalResponse][requests.length - 1]
+        if (response === undefined) throw new Error("unexpected provider request")
+        for (const block of response.content) {
+          if (block.type === "text") onText(block.text)
+        }
+        return response
+      },
+    }
+    const agent = new Agent(createDependencies(session, provider, async (name, input) => {
+      if (typeof input !== "object" || input === null || !("path" in input) || typeof input.path !== "string") {
+        throw new Error("expected path input")
+      }
+      executionOrder.push(`${name}:${input.path}`)
+      return { output: `contents of ${input.path}`, isError: false }
+    }))
+
+    const events = await collect(agent.turn("read both"))
+
+    expect(executionOrder).toEqual(["read_file:one.txt", "read_file:two.txt"])
+    expect(events.map((event) => event._tag)).toEqual([
+      "StepStarted", "ToolCall", "ToolResult", "StepStarted", "ToolCall", "ToolResult", "StepStarted", "TextDelta", "Completed",
+    ])
+    expect(requests).toHaveLength(3)
+    expect(requests[2]?.[4]).toEqual({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "tool-round-2", content: "contents of two.txt" }],
+    })
+  })
+
+  test("does not execute text that merely mentions a tool", async () => {
+    let executions = 0
+    const response = message([{ type: "text", text: "Use read_file on the source next.", citations: null }], "end_turn")
+    const agent = new Agent(createDependencies(createSession(), {
+      async stream(_messages, onText) {
+        onText("Use read_file on the source next.")
+        return response
+      },
+    }, async () => {
+      executions++
+      return { output: "should not run", isError: false }
+    }))
+
+    await collect(agent.turn("what should I do?"))
+
+    expect(executions).toBe(0)
   })
 
   test("pauses without inventing a continuation", async () => {
@@ -311,6 +411,46 @@ describe("Agent turn", () => {
     expect(agent.running).toBe(false)
   })
 
+  test("preserves partial text events when the provider fails", async () => {
+    const agent = new Agent(createDependencies(createSession(), {
+      async stream(_messages, onText) {
+        onText("partial")
+        throw new Error("stream disconnected")
+      },
+    }, async () => ({ output: "unused", isError: false })))
+    const events: AgentEvent[] = []
+
+    let failureError: unknown
+    try {
+      await Effect.runPromise(Stream.runForEach(agent.turn("stream failure"), (event) => Effect.sync(() => {
+        events.push(event)
+      })))
+    } catch (error) {
+      failureError = error
+    }
+
+    expect(failureError).toBeInstanceOf(ModelError)
+    expect(events).toEqual([
+      { _tag: "StepStarted", step: 1 },
+      { _tag: "TextDelta", text: "partial" },
+      { _tag: "Error", error: expect.any(ModelError) },
+    ])
+  })
+
+  test("reports malformed tool-use responses as model failures", async () => {
+    const response = message([{ type: "text", text: "No typed call.", citations: null }], "tool_use")
+    const agent = new Agent(createDependencies(createSession(), {
+      async stream() {
+        return response
+      },
+    }, async () => ({ output: "unused", isError: false })))
+
+    const error = await failure(agent, "malformed tools")
+
+    expect(error).toBeInstanceOf(ModelError)
+    expect((error as ModelError).message).toContain("typed tool call")
+  })
+
   test("wraps provider and session failures without hiding partial history", async () => {
     let providerCalls = 0
     const providerFailureSession = createSession()
@@ -345,6 +485,29 @@ describe("Agent turn", () => {
     expect(sessionError).toBeInstanceOf(SessionError)
     expect(saveCalls).toBe(1)
     expect(saveProviderCalls).toBe(0)
+  })
+
+  test("reports an assistant-save failure after preserving the response in memory", async () => {
+    const response = message([{ type: "text", text: "Saved nowhere", citations: null }], "end_turn")
+    const session = createSession()
+    let saves = 0
+    const agent = new Agent(createDependencies(session, {
+      async stream() {
+        return response
+      },
+    }, async () => ({ output: "unused", isError: false }), async () => {
+      saves++
+      if (saves === 2) throw new Error("disk full")
+    }))
+
+    const error = await failure(agent, "save assistant")
+
+    expect(error).toBeInstanceOf(SessionError)
+    expect(session.messages).toEqual([
+      { role: "user", content: "save assistant" },
+      { role: "assistant", content: response.content },
+    ])
+    expect(saves).toBe(2)
   })
 
   test("logs safe operational metadata for steps and tools", async () => {

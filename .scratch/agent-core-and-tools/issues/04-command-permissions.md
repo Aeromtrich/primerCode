@@ -1,6 +1,6 @@
 # Implement run_command and permission boundaries
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 02
 Spec: ../spec.md
@@ -35,3 +35,13 @@ Make command execution explicit, observable, and fail-closed while preserving th
 Use temporary roots and deterministic permission services. Assert stdout/stderr separation, exit codes, timeout state, output limits, cwd, rejection, and environment filtering through `executeTool`.
 
 ## Comments
+
+## Answer
+
+Implemented in merge `c8f4a4d` from `39437887617d138f6e657d4afd0f0dc4ef361813`.
+
+- Added the strict `run_command` tool with shell confirmation for every command, `HIGH-RISK` marking from the existing heuristic, fail-closed rejection when confirmation is absent or denied, `/bin/sh -c` execution from the project root, sensitive environment filtering, a positive timeout capped at 120000ms, and bounded output.
+- Returned stdout, stderr, exit code, timeout, truncation, and execution failures as separate structured fields; operational logs include outcome metadata without command contents or output.
+- Added focused coverage for permission boundaries, command outcomes, timeout and truncation behavior, cwd, environment filtering, logging, input validation, and spawn errors.
+
+Verification passed: `bun run typecheck`; `bun test` (25 passed, 0 failed); `bun run build`.

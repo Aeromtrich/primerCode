@@ -53,9 +53,9 @@ export const TOOL_DEFINITIONS = [
     input_schema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative text file path" },
-        start_line: { type: "integer", description: "Optional 1-based first line" },
-        end_line: { type: "integer", description: "Optional inclusive last line" },
+        path: { type: "string", minLength: 1, description: "Relative text file path" },
+        start_line: { type: "integer", minimum: 1, description: "Optional 1-based first line" },
+        end_line: { type: "integer", minimum: 1, description: "Optional inclusive last line" },
       },
       required: ["path"],
       additionalProperties: false,
@@ -69,7 +69,7 @@ export const TOOL_DEFINITIONS = [
     input_schema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative directory path" },
+        path: { type: "string", minLength: 1, description: "Relative directory path" },
       },
       required: ["path"],
       additionalProperties: false,
@@ -84,9 +84,9 @@ export const TOOL_DEFINITIONS = [
     input_schema: {
       type: "object",
       properties: {
-        pattern: { type: "string", description: "JavaScript regular expression" },
-        path: { type: "string", description: "Optional relative directory to search" },
-        max_results: { type: "integer", description: "Optional result limit, default 100" },
+        pattern: { type: "string", minLength: 1, description: "JavaScript regular expression" },
+        path: { type: "string", minLength: 1, description: "Optional relative directory to search" },
+        max_results: { type: "integer", minimum: 1, maximum: 500, description: "Optional result limit, default 100" },
       },
       required: ["pattern"],
       additionalProperties: false,
@@ -101,7 +101,7 @@ export const TOOL_DEFINITIONS = [
     input_schema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative target path" },
+        path: { type: "string", minLength: 1, description: "Relative target path" },
         content: { type: "string", description: "Complete UTF-8 file contents" },
       },
       required: ["path", "content"],
@@ -117,8 +117,8 @@ export const TOOL_DEFINITIONS = [
     input_schema: {
       type: "object",
       properties: {
-        command: { type: "string", description: "Shell command to execute" },
-        timeout_ms: { type: "integer", description: "Optional timeout in milliseconds, maximum 120000" },
+        command: { type: "string", minLength: 1, description: "Shell command to execute" },
+        timeout_ms: { type: "integer", minimum: 1, maximum: 120000, description: "Optional timeout in milliseconds, maximum 120000" },
       },
       required: ["command"],
       additionalProperties: false,
@@ -179,6 +179,11 @@ export function isDangerousShell(command: string): boolean {
 
 async function readFileTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
   const value = decodeInput(ReadFileInputSchema, input, ["path", "start_line", "end_line"], "read_file")
+  const start = value.start_line ?? 1
+  const requestedEnd = value.end_line
+  if (start < 1 || (requestedEnd !== undefined && requestedEnd < start)) {
+    throw new ToolInputError({ code: "invalid_line_range", message: `Invalid line range for ${value.path}` })
+  }
   const target = await canonicalTarget(context.root, value.path, false)
   const information = await stat(target)
   if (information.isDirectory()) {
@@ -190,10 +195,8 @@ async function readFileTool(input: unknown, context: ToolContext): Promise<ToolE
 
   const text = await readUtf8Text(target, value.path)
   const lines = text.split("\n")
-  const start = value.start_line ?? 1
-  const endWasProvided = value.end_line !== undefined
-  const end = value.end_line ?? Math.min(lines.length, start + 500)
-  if (start < 1 || end < start || start > lines.length || (endWasProvided && end > lines.length)) {
+  const end = requestedEnd ?? Math.min(lines.length, start + 500)
+  if (start > lines.length || (requestedEnd !== undefined && end > lines.length)) {
     throw new ToolInputError({ code: "invalid_line_range", message: `Invalid line range for ${value.path}` })
   }
   return {
@@ -221,8 +224,6 @@ async function listDirectoryTool(input: unknown, context: ToolContext): Promise<
 
 async function searchCodeTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
   const value = decodeInput(SearchCodeInputSchema, input, ["pattern", "path", "max_results"], "search_code")
-  const requestedPath = value.path ?? "."
-  const target = await canonicalTarget(context.root, requestedPath, false)
   const maximum = value.max_results ?? 100
   if (maximum < 1 || maximum > 500) {
     throw new ToolInputError({ code: "invalid_max_results", message: "max_results must be between 1 and 500" })
@@ -236,6 +237,8 @@ async function searchCodeTool(input: unknown, context: ToolContext): Promise<Too
       message: `Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`,
     })
   }
+  const requestedPath = value.path ?? "."
+  const target = await canonicalTarget(context.root, requestedPath, false)
 
   const results: string[] = []
   await walk(target, async (file) => {
@@ -454,7 +457,7 @@ function decodeInput<S extends Schema.ConstraintDecoder<unknown>>(
     throw new ToolInputError({ code: "unknown_input_field", message: `${toolName} does not accept: ${unknownKeys.join(", ")}` })
   }
   try {
-    return Schema.decodeUnknownSync(schema)(input)
+    return Schema.decodeUnknownSync(schema, { onExcessProperty: "error" })(input)
   } catch (error) {
     throw new ToolInputError({
       code: "invalid_input",

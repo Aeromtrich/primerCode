@@ -1,0 +1,19 @@
+# Agent core and tools
+
+Spec: [spec.md](./spec.md)
+
+This map tracks the local ticket graph for the Agent core and project tools MVP. Tickets are implemented on one integration branch; `Blocked by` controls the frontier.
+
+## Graph
+
+- `01-agent-contracts.md`: Effect errors, normalized events, Provider interface, and injectable Agent dependencies. No blockers.
+- `02-tool-protocol.md`: strict tool schemas, input decoding, structured tool failures, and the public tool registry. Blocked by 01.
+- `03-file-tools.md`: `read_file`, `list_directory`, `write_file`, UTF-8 behavior, path and symlink boundaries. Blocked by 02.
+- `04-command-permissions.md`: `run_command`, permission confirmation, dangerous-command marking, timeout, and command result shape. Blocked by 02.
+- `05-agent-loop.md`: Effect Stream Agent turn, message history, tool_result round trips, multi-round loop, stop reasons, cancellation, and loop limits. Blocked by 01, 02, 03, 04.
+- `06-cli-logging.md`: CLI event consumption, terminal rendering, cancellation wiring, and operational logging. Blocked by 05.
+- `07-regression-tests.md`: high-level Agent seam tests, tool behavior tests, integration smoke verification, and final typecheck/test/build evidence. Blocked by 06.
+
+## Frontier
+
+The initial frontier is ticket 01. A ticket is available when its `Status:` is not `claimed` or `resolved` and every ticket in its `Blocked by:` line is `resolved`.

@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process"
-import { access, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
+import { access, lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
-import type Anthropic from "@anthropic-ai/sdk"
+import Anthropic from "@anthropic-ai/sdk"
+import { Predicate, Schema } from "effect"
 import type { Logger } from "./logger"
 import { PermissionService } from "./permissions"
+import { PermissionDenied, ToolExecutionError, ToolInputError, type ToolFailure } from "./errors"
 
 export type ToolContext = {
   root: string
@@ -14,23 +16,65 @@ export type ToolContext = {
 export type ToolExecutionResult = {
   output: string
   isError: boolean
+  error?: ToolFailure
 }
+
+const ReadFileInputSchema = Schema.Struct({
+  path: Schema.NonEmptyString,
+  start_line: Schema.optionalKey(Schema.Int),
+  end_line: Schema.optionalKey(Schema.Int),
+})
+
+const ListDirectoryInputSchema = Schema.Struct({
+  path: Schema.NonEmptyString,
+})
+
+const SearchCodeInputSchema = Schema.Struct({
+  pattern: Schema.NonEmptyString,
+  path: Schema.optionalKey(Schema.NonEmptyString),
+  max_results: Schema.optionalKey(Schema.Int),
+})
+
+const WriteFileInputSchema = Schema.Struct({
+  path: Schema.NonEmptyString,
+  content: Schema.String,
+})
+
+const RunCommandInputSchema = Schema.Struct({
+  command: Schema.NonEmptyString,
+  timeout_ms: Schema.optionalKey(Schema.Int),
+})
 
 export const TOOL_DEFINITIONS = [
   {
     name: "read_file",
     description:
-      "Read a project file or list a project directory. Use this before changing code. Paths are relative to the project root.",
+      "Read a UTF-8 project text file. Use list_directory to inspect a directory. Paths are relative to the project root.",
     input_schema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file or directory path" },
+        path: { type: "string", description: "Relative text file path" },
         start_line: { type: "integer", description: "Optional 1-based first line" },
         end_line: { type: "integer", description: "Optional inclusive last line" },
       },
       required: ["path"],
       additionalProperties: false,
     },
+    strict: true,
+    eager_input_streaming: true,
+  },
+  {
+    name: "list_directory",
+    description: "List entries in a project directory. Paths are relative to the project root.",
+    input_schema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative directory path" },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    strict: true,
     eager_input_streaming: true,
   },
   {
@@ -47,12 +91,13 @@ export const TOOL_DEFINITIONS = [
       required: ["pattern"],
       additionalProperties: false,
     },
+    strict: true,
     eager_input_streaming: true,
   },
   {
     name: "write_file",
     description:
-      "Create or replace a project text file. Always call this only after inspecting the existing file and explain the intended change to the user through the permission prompt.",
+      "Create or replace a UTF-8 project text file. Parent directories must already exist. Existing files require user approval.",
     input_schema: {
       type: "object",
       properties: {
@@ -62,12 +107,13 @@ export const TOOL_DEFINITIONS = [
       required: ["path", "content"],
       additionalProperties: false,
     },
+    strict: true,
     eager_input_streaming: true,
   },
   {
-    name: "run_shell",
+    name: "run_command",
     description:
-      "Run a project shell command for tests, builds, or inspection. Dangerous commands require user approval. The command runs with the project root as its working directory.",
+      "Run a shell command in the project root. Every command requires user approval; dangerous commands are marked high risk. Returns stdout, stderr, exit code, and timeout status.",
     input_schema: {
       type: "object",
       properties: {
@@ -77,6 +123,7 @@ export const TOOL_DEFINITIONS = [
       required: ["command"],
       additionalProperties: false,
     },
+    strict: true,
     eager_input_streaming: true,
   },
 ] satisfies Anthropic.Tool[]
@@ -90,19 +137,21 @@ export async function executeTool(
     switch (name) {
       case "read_file":
         return await readFileTool(input, context)
+      case "list_directory":
+        return await listDirectoryTool(input, context)
       case "search_code":
         return await searchCodeTool(input, context)
       case "write_file":
         return await writeFileTool(input, context)
-      case "run_shell":
-        return await runShellTool(input, context)
+      case "run_command":
+        return await runCommandTool(input, context)
       default:
-        return { output: `Unknown tool: ${name}`, isError: true }
+        return toToolResult(new ToolInputError({ code: "unknown_tool", message: `Unknown tool: ${name}` }))
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    await context.logger.error("tool failed", { tool: name, error: message })
-    return { output: message, isError: true }
+    const failure = classifyToolFailure(error)
+    await context.logger.error("tool failed", { tool: name, code: failure.code, error: failure.message })
+    return toToolResult(failure)
   }
 }
 
@@ -125,23 +174,24 @@ export function isDangerousShell(command: string): boolean {
 }
 
 async function readFileTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
-  const value = readObject(input)
-  const requested = requiredString(value, "path")
-  const target = await canonicalTarget(context.root, requested, false)
+  const value = decodeInput(ReadFileInputSchema, input, ["path", "start_line", "end_line"], "read_file")
+  const target = await canonicalTarget(context.root, value.path, false)
   const information = await stat(target)
-
   if (information.isDirectory()) {
-    const entries = (await readdir(target, { withFileTypes: true }))
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((entry) => `${entry.name}${entry.isDirectory() ? "/" : ""}`)
-    return { output: entries.join("\n") || "(empty directory)", isError: false }
+    throw new ToolExecutionError({ code: "directory_not_allowed", message: `Not a text file: ${value.path}` })
+  }
+  if (!information.isFile()) {
+    throw new ToolExecutionError({ code: "file_type_not_allowed", message: `Not a regular file: ${value.path}` })
   }
 
-  const text = await readFile(target, "utf8")
+  const text = await readUtf8Text(target, value.path)
   const lines = text.split("\n")
-  const start = optionalInteger(value, "start_line") ?? 1
-  const end = optionalInteger(value, "end_line") ?? Math.min(lines.length, start + 500)
-  if (start < 1 || end < start) throw new Error("start_line/end_line must describe a valid range")
+  const start = value.start_line ?? 1
+  const endWasProvided = value.end_line !== undefined
+  const end = value.end_line ?? Math.min(lines.length, start + 500)
+  if (start < 1 || end < start || start > lines.length || (endWasProvided && end > lines.length)) {
+    throw new ToolInputError({ code: "invalid_line_range", message: `Invalid line range for ${value.path}` })
+  }
   return {
     output: lines
       .slice(start - 1, end)
@@ -152,17 +202,35 @@ async function readFileTool(input: unknown, context: ToolContext): Promise<ToolE
   }
 }
 
+async function listDirectoryTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
+  const value = decodeInput(ListDirectoryInputSchema, input, ["path"], "list_directory")
+  const target = await canonicalTarget(context.root, value.path, false)
+  const information = await stat(target)
+  if (!information.isDirectory()) {
+    throw new ToolExecutionError({ code: "directory_required", message: `Not a directory: ${value.path}` })
+  }
+  const entries = (await readdir(target, { withFileTypes: true }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => `${entry.name}${entry.isDirectory() ? "/" : ""}`)
+  return { output: entries.join("\n") || "(empty directory)", isError: false }
+}
+
 async function searchCodeTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
-  const value = readObject(input)
-  const pattern = requiredString(value, "pattern")
-  const requestedPath = optionalString(value, "path") ?? "."
+  const value = decodeInput(SearchCodeInputSchema, input, ["pattern", "path", "max_results"], "search_code")
+  const requestedPath = value.path ?? "."
   const target = await canonicalTarget(context.root, requestedPath, false)
-  const maximum = Math.min(optionalInteger(value, "max_results") ?? 100, 500)
+  const maximum = value.max_results ?? 100
+  if (maximum < 1 || maximum > 500) {
+    throw new ToolInputError({ code: "invalid_max_results", message: "max_results must be between 1 and 500" })
+  }
   let expression: RegExp
   try {
-    expression = new RegExp(pattern)
+    expression = new RegExp(value.pattern)
   } catch (error) {
-    throw new Error(`Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`)
+    throw new ToolInputError({
+      code: "invalid_regular_expression",
+      message: `Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`,
+    })
   }
 
   const results: string[] = []
@@ -170,7 +238,7 @@ async function searchCodeTool(input: unknown, context: ToolContext): Promise<Too
     if (results.length >= maximum) return
     const information = await stat(file)
     if (!information.isFile() || information.size > 1_000_000) return
-    const text = await readFile(file, "utf8").catch(() => undefined)
+    const text = await readUtf8Text(file, path.relative(context.root, file)).catch(() => undefined)
     if (text === undefined) return
     text.split("\n").forEach((line, index) => {
       if (results.length >= maximum || !expression.test(line)) return
@@ -186,38 +254,81 @@ async function searchCodeTool(input: unknown, context: ToolContext): Promise<Too
 }
 
 async function writeFileTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
-  const value = readObject(input)
-  const requested = requiredString(value, "path")
-  const content = value.content
-  if (typeof content !== "string") throw new Error("content must be a string")
-  const target = await canonicalTarget(context.root, requested, true)
-  const oldContent = await readFile(target, "utf8").catch(() => "")
-  const relative = path.relative(context.root, target)
+  const value = decodeInput(WriteFileInputSchema, input, ["path", "content"], "write_file")
+  const target = await canonicalTarget(context.root, value.path, true)
+  const parent = path.dirname(target)
+  const parentInformation = await stat(parent).catch(() => undefined)
+  if (!parentInformation?.isDirectory()) {
+    throw new ToolExecutionError({ code: "parent_directory_missing", message: `Parent directory does not exist: ${parent}` })
+  }
+
+  let existing = false
+  try {
+    const information = await lstat(target)
+    if (information.isSymbolicLink()) {
+      throw new ToolExecutionError({ code: "symlink_not_allowed", message: `Symbolic-link targets are not writable: ${value.path}` })
+    }
+    if (!information.isFile()) {
+      throw new ToolExecutionError({ code: "file_type_not_allowed", message: `Not a regular file: ${value.path}` })
+    }
+    existing = true
+  } catch (error) {
+    if (nodeErrorCode(error) !== "ENOENT") throw error
+  }
+
   const approved = await context.permissions.confirm(
     "edit",
-    `${relative} (${oldContent ? "replace existing file" : "create file"}, ${content.length} characters)`,
+    `${path.relative(context.root, target)} (${existing ? "replace existing file" : "create file"}, ${value.content.length} characters)`,
   )
-  if (!approved) return { output: "User rejected the file change.", isError: true }
+  if (!approved) throw new PermissionDenied({ message: "User rejected the file change." })
 
-  await mkdir(path.dirname(target), { recursive: true })
-  await writeFile(target, content, "utf8")
-  await context.logger.info("file written", { path: relative, bytes: Buffer.byteLength(content) })
-  return { output: `Wrote ${relative} successfully.`, isError: false }
+  await writeFile(target, value.content, "utf8")
+  await context.logger.info("file written", {
+    path: path.relative(context.root, target),
+    bytes: Buffer.byteLength(value.content),
+  })
+  return { output: `Wrote ${path.relative(context.root, target)} successfully.`, isError: false }
 }
 
-async function runShellTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
-  const value = readObject(input)
-  const command = requiredString(value, "command")
-  const timeout = Math.min(optionalInteger(value, "timeout_ms") ?? 120_000, 120_000)
-  if (isDangerousShell(command)) {
-    const approved = await context.permissions.confirm("shell", command)
-    if (!approved) return { output: "User rejected the shell command.", isError: true }
+async function runCommandTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
+  const value = decodeInput(RunCommandInputSchema, input, ["command", "timeout_ms"], "run_command")
+  const timeout = value.timeout_ms ?? 120_000
+  if (timeout < 1 || timeout > 120_000) {
+    throw new ToolInputError({ code: "invalid_timeout", message: "timeout_ms must be between 1 and 120000" })
   }
-  await context.logger.info("shell command started", { length: command.length })
-  return await spawnShell(command, context.root, timeout)
+  const risk = isDangerousShell(value.command) ? "HIGH-RISK" : "normal"
+  const approved = await context.permissions.confirm("shell", `${risk}: ${value.command}`)
+  if (!approved) throw new PermissionDenied({ message: "User rejected the shell command." })
+
+  await context.logger.info("shell command started", { length: value.command.length, risk })
+  const result = await spawnShell(value.command, context.root, timeout)
+  const details = {
+    stdout: result.stdout,
+    stderr: result.stderr,
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+    outputTruncated: result.outputTruncated,
+  }
+  if (result.timedOut) {
+    const error = new ToolExecutionError({ code: "command_timeout", message: `Command timed out after ${timeout}ms.` })
+    return toToolResult(error, details)
+  }
+  if (result.exitCode !== 0) {
+    const error = new ToolExecutionError({ code: "command_failed", message: `Command exited with code ${result.exitCode ?? "unknown"}.` })
+    return toToolResult(error, details)
+  }
+  return { output: JSON.stringify(details), isError: false }
 }
 
-async function spawnShell(command: string, cwd: string, timeout: number): Promise<ToolExecutionResult> {
+type ShellResult = {
+  stdout: string
+  stderr: string
+  exitCode: number | null
+  timedOut: boolean
+  outputTruncated: boolean
+}
+
+async function spawnShell(command: string, cwd: string, timeout: number): Promise<ShellResult> {
   return await new Promise((resolve) => {
     const environment = { ...process.env }
     for (const key of Object.keys(environment)) {
@@ -228,32 +339,52 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
       env: environment,
       stdio: ["ignore", "pipe", "pipe"],
     })
-    const chunks: string[] = []
+    const stdoutChunks: string[] = []
+    const stderrChunks: string[] = []
     let size = 0
+    let outputTruncated = false
     let timedOut = false
-    const append = (chunk: Buffer) => {
-      if (size >= 100_000) return
+    let settled = false
+    const append = (target: string[], chunk: Buffer) => {
+      if (size >= 100_000) {
+        outputTruncated = true
+        return
+      }
       const remaining = 100_000 - size
       const text = chunk.toString("utf8").slice(0, remaining)
-      chunks.push(text)
+      target.push(text)
       size += text.length
+      if (text.length < chunk.byteLength) outputTruncated = true
     }
-    child.stdout.on("data", append)
-    child.stderr.on("data", append)
+    const finish = (result: ShellResult) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    child.stdout.on("data", (chunk: Buffer) => append(stdoutChunks, chunk))
+    child.stderr.on("data", (chunk: Buffer) => append(stderrChunks, chunk))
     const timer = setTimeout(() => {
       timedOut = true
       child.kill("SIGTERM")
     }, timeout)
     child.once("error", (error) => {
-      clearTimeout(timer)
-      resolve({ output: error.message, isError: true })
+      finish({
+        stdout: stdoutChunks.join(""),
+        stderr: `${stderrChunks.join("")}\n${error.message}`.trim(),
+        exitCode: null,
+        timedOut,
+        outputTruncated,
+      })
     })
     child.once("close", (code) => {
-      clearTimeout(timer)
-      const output = chunks.join("") + (size >= 100_000 ? "\n[output truncated]" : "")
-      if (timedOut) resolve({ output: `${output}\nCommand timed out after ${timeout}ms.`, isError: true })
-      else if (code !== 0) resolve({ output: `${output}\nExit code: ${code ?? "unknown"}`, isError: true })
-      else resolve({ output: output || "Command completed successfully.", isError: false })
+      finish({
+        stdout: stdoutChunks.join(""),
+        stderr: stderrChunks.join(""),
+        exitCode: code,
+        timedOut,
+        outputTruncated,
+      })
     })
   })
 }
@@ -269,7 +400,8 @@ async function canonicalTarget(root: string, requested: string, allowMissing: bo
   try {
     const canonical = await realpath(target)
     return resolveInsideRoot(canonicalRoot, path.relative(canonicalRoot, canonical))
-  } catch {
+  } catch (error) {
+    if (nodeErrorCode(error) !== "ENOENT") throw error
     const parent = await nearestExistingParent(target)
     const canonicalParent = await realpath(parent)
     return resolveInsideRoot(canonicalRoot, path.relative(canonicalRoot, path.resolve(canonicalParent, path.relative(parent, target))))
@@ -304,27 +436,75 @@ async function walk(target: string, visit: (file: string) => Promise<void>): Pro
   }
 }
 
-function readObject(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Tool input must be an object")
-  return value as Record<string, unknown>
+function decodeInput<S extends Schema.Schema.Any>(
+  schema: S,
+  input: unknown,
+  keys: readonly string[],
+  toolName: string,
+): Schema.Schema.Type<S> {
+  if (!Predicate.isRecord(input)) {
+    throw new ToolInputError({ code: "invalid_input", message: `${toolName} input must be an object` })
+  }
+  const unknownKeys = Object.keys(input).filter((key) => !keys.includes(key))
+  if (unknownKeys.length > 0) {
+    throw new ToolInputError({ code: "unknown_input_field", message: `${toolName} does not accept: ${unknownKeys.join(", ")}` })
+  }
+  try {
+    return Schema.decodeUnknownSync(schema)(input)
+  } catch (error) {
+    throw new ToolInputError({
+      code: "invalid_input",
+      message: `${toolName} input is invalid: ${error instanceof Error ? error.message : String(error)}`,
+    })
+  }
 }
 
-function requiredString(value: Record<string, unknown>, key: string): string {
-  const result = value[key]
-  if (typeof result !== "string" || result.length === 0) throw new Error(`${key} must be a non-empty string`)
-  return result
+async function readUtf8Text(target: string, displayPath: string): Promise<string> {
+  try {
+    const data = await readFile(target)
+    return new TextDecoder("utf-8", { fatal: true }).decode(data)
+  } catch (error) {
+    const code = nodeErrorCode(error)
+    if (code === "ENOENT") {
+      throw new ToolExecutionError({ code: "file_not_found", message: `File not found: ${displayPath}` })
+    }
+    if (error instanceof TypeError) {
+      throw new ToolExecutionError({ code: "invalid_utf8", message: `File is not valid UTF-8: ${displayPath}` })
+    }
+    throw error
+  }
 }
 
-function optionalString(value: Record<string, unknown>, key: string): string | undefined {
-  const result = value[key]
-  if (result === undefined) return undefined
-  if (typeof result !== "string") throw new Error(`${key} must be a string`)
-  return result
+function classifyToolFailure(error: unknown): ToolFailure {
+  if (error instanceof ToolInputError || error instanceof ToolExecutionError || error instanceof PermissionDenied) {
+    return error
+  }
+  const code = nodeErrorCode(error)
+  if (code === "ENOENT") {
+    return new ToolExecutionError({ code: "file_not_found", message: "The requested path does not exist." })
+  }
+  if (error instanceof Error && error.message.includes("escapes the project root")) {
+    return new ToolExecutionError({ code: "path_outside_root", message: error.message })
+  }
+  return new ToolExecutionError({
+    code: "tool_execution_failed",
+    message: error instanceof Error ? error.message : String(error),
+  })
 }
 
-function optionalInteger(value: Record<string, unknown>, key: string): number | undefined {
-  const result = value[key]
-  if (result === undefined) return undefined
-  if (typeof result !== "number" || !Number.isSafeInteger(result)) throw new Error(`${key} must be an integer`)
-  return result
+function toToolResult(failure: ToolFailure, details?: Record<string, unknown>): ToolExecutionResult {
+  return {
+    output: JSON.stringify({
+      ...(details ?? {}),
+      error: { kind: failure._tag, code: failure instanceof ToolInputError || failure instanceof ToolExecutionError ? failure.code : "permission_denied", message: failure.message },
+    }),
+    isError: true,
+    error: failure,
+  }
+}
+
+function nodeErrorCode(error: unknown): string | undefined {
+  if (!Predicate.isRecord(error)) return undefined
+  const code = error.code
+  return typeof code === "string" ? code : undefined
 }

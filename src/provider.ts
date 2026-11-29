@@ -3,7 +3,15 @@ import type { Config } from "./config"
 import type { Logger } from "./logger"
 import { TOOL_DEFINITIONS } from "./tools"
 
-export class ClaudeProvider {
+export type ModelProvider = {
+  stream(
+    messages: Anthropic.MessageParam[],
+    onText: (text: string) => void,
+    signal: AbortSignal,
+  ): Promise<Anthropic.Message>
+}
+
+export class ClaudeProvider implements ModelProvider {
   private readonly client: Anthropic
 
   constructor(
@@ -61,7 +69,8 @@ function systemPrompt(root: string): string {
     "You are PrimerCode, a careful terminal coding assistant.",
     `The project root is ${root}. Treat all model-provided paths as relative to that root.`,
     "Use read_file and search_code before editing. Use write_file for complete file replacements.",
-    "Use run_shell for tests, builds, and inspection. Do not claim that a command or edit succeeded unless its tool result says it succeeded.",
+    "Use list_directory to inspect directories. Use run_command for tests, builds, and inspection.",
+    "Every write_file and run_command call requires user approval. Do not claim that a command or edit succeeded unless its tool result says it succeeded.",
     "Keep changes focused. If a tool fails, explain the failure and try a safe alternative.",
     "When you finish, summarize what changed and what verification was run.",
   ].join("\n")

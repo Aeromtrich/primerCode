@@ -1,12 +1,18 @@
 import Anthropic from "@anthropic-ai/sdk"
-import { Context, Effect, Stream } from "effect"
+import { Cause, Context, Effect, Queue, Stream } from "effect"
 import type { Config } from "./config"
-import type { AgentError } from "./errors"
+import {
+  InvalidStopReason,
+  LoopLimitExceeded,
+  ModelError,
+  SessionError,
+  type AgentError,
+} from "./errors"
 import type { Logger } from "./logger"
 import type { PermissionService } from "./permissions"
 import type { ModelProvider } from "./provider"
 import type { SessionFile, SessionStore } from "./storage"
-import { executeTool, type ToolContext, type ToolExecutionResult } from "./tools"
+import type { ToolContext, ToolExecutionResult } from "./tools"
 
 export type AgentCompletionReason = "end_turn" | "stop_sequence"
 
@@ -49,24 +55,19 @@ export type AgentServiceShape = {
 
 export class AgentService extends Context.Service<AgentService, AgentServiceShape>()("primercode/AgentService") {}
 
+type EmitEvent = (event: AgentEvent) => void
+
 export class Agent {
   private controller: AbortController | undefined
 
-  constructor(
-    private readonly config: Config,
-    private readonly provider: ModelProvider,
-    private readonly store: SessionStore,
-    private readonly permissions: PermissionService,
-    private readonly logger: Logger,
-    private session: SessionFile,
-  ) {}
+  constructor(private readonly dependencies: AgentDependencies) {}
 
   get sessionID() {
-    return this.session.id
+    return this.dependencies.session.id
   }
 
   get messages() {
-    return this.session.messages
+    return this.dependencies.session.messages
   }
 
   get running() {
@@ -77,80 +78,213 @@ export class Agent {
     this.controller?.abort()
   }
 
-  async run(input: string): Promise<void> {
-    if (this.controller) throw new Error("An Agent turn is already running")
-    this.controller = new AbortController()
-    this.session.messages.push({ role: "user", content: input })
-    await this.store.save(this.session)
-
-    try {
-      for (let step = 1; step <= this.config.maxSteps; step++) {
-        await this.logger.info("agent step started", { sessionID: this.session.id, step })
-        let printedText = false
-        const response = await this.provider.stream(
-          this.session.messages,
-          (text) => {
-            printedText = true
-            process.stdout.write(text)
-          },
-          this.controller.signal,
-        )
-        if (printedText) process.stdout.write("\n")
-        this.session.messages.push({ role: "assistant", content: response.content })
-        await this.store.save(this.session)
-
-        if (response.stop_reason === "refusal") {
-          const explanation = response.stop_details?.explanation ?? "The model refused this request."
-          process.stdout.write(`[model refusal] ${explanation}\n`)
-          return
-        }
-        if (response.stop_reason === "end_turn") return
-        if (response.stop_reason === "pause_turn") continue
-
-        const calls = response.content.filter((block): block is Anthropic.ToolUseBlock => block.type === "tool_use")
-        if (response.stop_reason === "max_tokens" && calls.length > 0) {
-          throw new Error("The model reached max_tokens while preparing a tool call; no tool was executed.")
-        }
-        if (calls.length === 0) return
-
-        const results: Anthropic.ToolResultBlockParam[] = []
-        const context: ToolContext = {
-          root: this.config.root,
-          permissions: this.permissions,
-          logger: this.logger,
-        }
-        for (const call of calls) {
-          process.stdout.write(`\n[tool] ${call.name}\n`)
-          const result = await executeTool(call.name, call.input, context)
-          process.stdout.write(`[tool ${result.isError ? "error" : "done"}] ${summarize(result.output)}\n`)
-          results.push({
-            type: "tool_result",
-            tool_use_id: call.id,
-            content: result.output,
-            ...(result.isError ? { is_error: true } : {}),
-          })
-        }
-        this.session.messages.push({ role: "user", content: results })
-        await this.store.save(this.session)
+  turn(input: string): Stream.Stream<AgentEvent, AgentError> {
+    return Stream.callback<AgentEvent, AgentError>((queue) => {
+      if (this.controller !== undefined) {
+        return Effect.sync(() => {
+          const error = new ModelError({ message: "An Agent turn is already running." })
+          Queue.offerUnsafe(queue, { _tag: "Error", error })
+          Queue.failCauseUnsafe(queue, Cause.fail(error))
+        })
       }
-      throw new Error(`Agent stopped after reaching the ${this.config.maxSteps}-step limit.`)
-    } catch (error) {
-      await this.logger.error("agent turn failed", {
-        sessionID: this.session.id,
-        error: error instanceof Error ? error.message : String(error),
-      })
-      if (this.controller.signal.aborted) {
-        process.stdout.write("\n[interrupted] The current turn was cancelled. The session history was saved.\n")
+
+      const controller = new AbortController()
+      this.controller = controller
+      const emit: EmitEvent = (event) => {
+        Queue.offerUnsafe(queue, event)
+      }
+
+      void this.runTurn(input, controller.signal, emit)
+        .then(() => {
+          if (this.controller === controller) this.controller = undefined
+          Queue.endUnsafe(queue)
+        })
+        .catch((error: unknown) => {
+          if (this.controller === controller) this.controller = undefined
+          const agentError = toAgentError(error)
+          void this.dependencies.logger
+            .error("agent turn failed", {
+              sessionID: this.dependencies.session.id,
+              error: agentError.message,
+            })
+            .catch(() => undefined)
+          emit({ _tag: "Error", error: agentError })
+          Queue.failCauseUnsafe(queue, Cause.fail(agentError))
+        })
+        .finally(() => {
+          if (this.controller === controller) this.controller = undefined
+        })
+
+      return Effect.acquireRelease(
+        Effect.succeed(undefined),
+        () =>
+          Effect.sync(() => {
+            controller.abort()
+            if (this.controller === controller) this.controller = undefined
+          }),
+      )
+    })
+  }
+
+  async run(input: string): Promise<void> {
+    await Effect.runPromise(Stream.runCollect(this.turn(input)))
+  }
+
+  private async runTurn(input: string, signal: AbortSignal, emit: EmitEvent): Promise<void> {
+    this.dependencies.session.messages.push({ role: "user", content: input })
+    await this.saveSession()
+
+    for (let step = 1; step <= this.dependencies.config.maxSteps; step++) {
+      if (signal.aborted) {
+        emit({ _tag: "Cancelled" })
         return
       }
-      throw error
-    } finally {
-      this.controller = undefined
+
+      await this.dependencies.logger.info("agent step started", {
+        sessionID: this.dependencies.session.id,
+        step,
+      })
+      emit({ _tag: "StepStarted", step })
+
+      let response: Anthropic.Message
+      try {
+        response = await this.dependencies.provider.stream(
+          this.dependencies.session.messages,
+          (text) => emit({ _tag: "TextDelta", text }),
+          signal,
+        )
+      } catch (error) {
+        if (signal.aborted) {
+          emit({ _tag: "Cancelled" })
+          return
+        }
+        throw new ModelError({ message: messageOf(error) })
+      }
+
+      this.dependencies.session.messages.push({ role: "assistant", content: response.content })
+      await this.saveSession()
+
+      const reason: string | null = response.stop_reason
+      if (reason === "end_turn" || reason === "stop_sequence") {
+        emit({ _tag: "Completed", stopReason: reason })
+        return
+      }
+      if (reason === "pause_turn") {
+        emit({ _tag: "Paused", reason })
+        return
+      }
+      if (reason === "max_tokens") {
+        throw new ModelError({ message: "The model response was truncated at max_tokens." })
+      }
+      if (reason === "refusal") {
+        const explanation = response.stop_details?.explanation ?? "The model refused this request."
+        throw new ModelError({ message: explanation })
+      }
+      if (reason === "tool_use") {
+        const continued = await this.executeToolCalls(response.content, signal, emit)
+        if (!continued) return
+        continue
+      }
+      if (reason === null) {
+        throw new InvalidStopReason({ message: "The model response did not include a stop reason." })
+      }
+      if (isContextWindowStopReason(reason)) {
+        throw new ModelError({ message: `The model context window was exhausted (${reason}).` })
+      }
+      throw new InvalidStopReason({ message: `Unsupported model stop reason: ${reason}` })
+    }
+
+    throw new LoopLimitExceeded({
+      message: `Agent stopped after reaching the ${this.dependencies.config.maxSteps}-step limit.`,
+    })
+  }
+
+  private async executeToolCalls(
+    content: Anthropic.ContentBlock[],
+    signal: AbortSignal,
+    emit: EmitEvent,
+  ): Promise<boolean> {
+    const calls = content.filter(isToolUseBlock)
+    if (calls.length === 0) {
+      throw new ModelError({ message: "The model requested tool use without a typed tool call." })
+    }
+
+    const results: Anthropic.ToolResultBlockParam[] = []
+    const context: ToolContext = {
+      root: this.dependencies.config.root,
+      permissions: this.dependencies.permissions,
+      logger: this.dependencies.logger,
+    }
+    for (const call of calls) {
+      if (signal.aborted) {
+        emit({ _tag: "Cancelled" })
+        return false
+      }
+
+      emit({ _tag: "ToolCall", id: call.id, name: call.name, input: call.input })
+      let result: ToolExecutionResult
+      try {
+        result = await this.dependencies.executeTool(call.name, call.input, context)
+      } catch (error) {
+        if (signal.aborted) {
+          emit({ _tag: "Cancelled" })
+          return false
+        }
+        throw new ModelError({ message: `Tool ${call.name} failed: ${messageOf(error)}` })
+      }
+      emit({
+        _tag: "ToolResult",
+        id: call.id,
+        name: call.name,
+        output: result.output,
+        isError: result.isError,
+      })
+      results.push({
+        type: "tool_result",
+        tool_use_id: call.id,
+        content: result.output,
+        ...(result.isError ? { is_error: true } : {}),
+      })
+    }
+
+    if (signal.aborted) {
+      emit({ _tag: "Cancelled" })
+      return false
+    }
+    this.dependencies.session.messages.push({ role: "user", content: results })
+    await this.saveSession()
+    return true
+  }
+
+  private async saveSession(): Promise<void> {
+    try {
+      await this.dependencies.store.save(this.dependencies.session)
+    } catch (error) {
+      throw new SessionError({ message: messageOf(error) })
     }
   }
 }
 
-function summarize(output: string): string {
-  const line = output.replace(/\s+/g, " ").trim()
-  return line.length > 300 ? `${line.slice(0, 300)}…` : line
+function isToolUseBlock(block: Anthropic.ContentBlock): block is Anthropic.ToolUseBlock {
+  return block.type === "tool_use"
+}
+
+function isContextWindowStopReason(reason: string): boolean {
+  return reason === "context_window_exceeded" || reason === "model_context_window_exceeded"
+}
+
+function toAgentError(error: unknown): AgentError {
+  if (
+    error instanceof ModelError ||
+    error instanceof SessionError ||
+    error instanceof LoopLimitExceeded ||
+    error instanceof InvalidStopReason
+  ) {
+    return error
+  }
+  return new ModelError({ message: messageOf(error) })
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }

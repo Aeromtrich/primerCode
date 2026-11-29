@@ -195,7 +195,7 @@ async function readFileTool(input: unknown, context: ToolContext): Promise<ToolE
 
   const text = await readUtf8Text(target, value.path)
   const lines = text.split("\n")
-  const end = requestedEnd ?? Math.min(lines.length, start + 500)
+  const end = requestedEnd ?? Math.min(lines.length, start + 499)
   if (start > lines.length || (requestedEnd !== undefined && end > lines.length)) {
     throw new ToolInputError({ code: "invalid_line_range", message: `Invalid line range for ${value.path}` })
   }
@@ -262,7 +262,8 @@ async function searchCodeTool(input: unknown, context: ToolContext): Promise<Too
 
 async function writeFileTool(input: unknown, context: ToolContext): Promise<ToolExecutionResult> {
   const value = decodeInput(WriteFileInputSchema, input, ["path", "content"], "write_file")
-  const target = await canonicalTarget(context.root, value.path, true)
+  const target = resolveInsideRoot(context.root, value.path)
+  await canonicalTarget(context.root, value.path, true)
   const parent = path.dirname(target)
   const parentInformation = await stat(parent).catch(() => undefined)
   if (!parentInformation?.isDirectory()) {

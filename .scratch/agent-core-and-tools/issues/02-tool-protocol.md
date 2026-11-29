@@ -1,6 +1,6 @@
 # Define strict tool protocol and structured failures
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 01
 Spec: ../spec.md
@@ -34,3 +34,9 @@ Make the model-facing tool registry and execution boundary strict, explicit, and
 Use the public `executeTool` boundary with temporary roots, silent logs, and deterministic permissions. Assert output/error behavior, not schema implementation details.
 
 ## Comments
+
+## Answer
+
+Implemented the strict tool protocol and merged it at `74fb8eb`: the public registry now exposes `read_file`, `list_directory`, `search_code`, `write_file`, and `run_command`; Effect Schema validation rejects malformed or extra-field inputs before execution; structured tool errors preserve `is_error`; and Anthropic tool definitions include strict JSON schemas with eager-streaming local validation.
+
+Verification: `bun run typecheck` passed; `bun test` passed with 13 tests and 0 failures; `bun run build` bundled 526 modules successfully.

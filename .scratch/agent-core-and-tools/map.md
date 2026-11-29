@@ -21,3 +21,4 @@ The initial frontier is ticket 01. A ticket is available when its `Status:` is n
 ## Decisions-so-far
 
 - Ticket 01 resolved at merge tip `b3e0821`; the Agent/Effect contracts and fake-provider seam are available to ticket 02. See [01-agent-contracts.md](./issues/01-agent-contracts.md).
+- Ticket 02 resolved at merge tip `74fb8eb`; strict tool schemas, structured failures, and the five-tool public registry are available to tickets 03 and 04. See [02-tool-protocol.md](./issues/02-tool-protocol.md).

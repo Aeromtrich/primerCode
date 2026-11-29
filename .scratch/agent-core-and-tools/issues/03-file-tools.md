@@ -1,6 +1,6 @@
 # Harden project file tools
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 02
 Spec: ../spec.md
@@ -35,3 +35,7 @@ Implement the agreed file-tool semantics without removing existing project brows
 Use temporary project roots and the public `executeTool` boundary. Cover normal reads, line ranges, missing files, directories, invalid UTF-8, parent directories, permissions, traversal, and symlink cases.
 
 ## Comments
+
+## Answer
+
+Implemented and merged ticket 03. `read_file` now accepts only regular UTF-8 files, supports inclusive bounded line ranges, and returns structured errors for invalid reads. `list_directory` remains the directory browsing boundary. `write_file` requires edit approval for both creation and replacement, rejects missing parents, directories, non-regular files, symlink targets, lexical traversal, and external canonical targets. The ticket tests cover these boundaries, UTF-8 handling, ranges, permissions, and symlink cases. Ticket 04 command-permission behavior remains intact, including approval, risk marking, timeouts, filtered environment, structured results, and outcome logging.

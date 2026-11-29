@@ -42,6 +42,33 @@ describe("project tools", () => {
     expect(() => resolveInsideRoot(root, "/tmp/outside.txt")).toThrow("escapes")
   })
 
+  test("rejects missing and incorrectly typed tool input before side effects", async () => {
+    const root = await createTemporaryDirectory()
+    let confirmations = 0
+    const context: ToolContext = {
+      root,
+      logger,
+      permissions: {
+        confirm: async () => {
+          confirmations++
+          return true
+        },
+      },
+    }
+
+    const missingReadPath = await executeTool("read_file", {}, context)
+    const wrongReadPath = await executeTool("read_file", { path: 42 }, context)
+    const missingWriteContent = await executeTool("write_file", { path: "new.txt" }, context)
+    const wrongCommand = await executeTool("run_command", { command: ["pwd"] }, context)
+
+    for (const result of [missingReadPath, wrongReadPath, missingWriteContent, wrongCommand]) {
+      expect(result.isError).toBe(true)
+      expect(JSON.parse(result.output).error.kind).toBe("ToolInputError")
+      expect(JSON.parse(result.output).error.code).toBe("invalid_input")
+    }
+    expect(confirmations).toBe(0)
+  })
+
   test("reads and searches actual project files", async () => {
     const root = await createTemporaryDirectory()
     await writeFile(path.join(root, "example.ts"), "const answer = 42\nconsole.log(answer)\n", "utf8")
@@ -144,6 +171,28 @@ describe("project tools", () => {
     expect(JSON.parse(read.output).error.code).toBe("directory_not_allowed")
   })
 
+  test("rejects file targets passed to directory listing", async () => {
+    const root = await createTemporaryDirectory()
+    await writeFile(path.join(root, "file.txt"), "content", "utf8")
+    const result = await executeTool("list_directory", { path: "file.txt" }, await createContext(root, "yes"))
+
+    expect(result.isError).toBe(true)
+    expect(JSON.parse(result.output).error.code).toBe("directory_required")
+  })
+
+  test("limits search results through the public search boundary", async () => {
+    const root = await createTemporaryDirectory()
+    await writeFile(path.join(root, "one.ts"), "needle one\nneedle two\n", "utf8")
+    await writeFile(path.join(root, "two.ts"), "needle three\n", "utf8")
+
+    const result = await executeTool("search_code", { pattern: "needle", max_results: 1 }, await createContext(root, "yes"))
+
+    expect(result.isError).toBe(false)
+    expect(result.output.split("\n")).toHaveLength(1)
+    expect(result.output).toMatch(/^(one|two)\.ts:1: needle (one|three)$/)
+    expect(result.output).not.toContain("/private/")
+  })
+
   test("requires approval before writing and supports empty files", async () => {
     const root = await createTemporaryDirectory()
     const context = await createContext(root, "yes")
@@ -209,6 +258,19 @@ describe("project tools", () => {
     expect(await readFile(path.join(root, "target.txt"), "utf8")).toBe("original")
   })
 
+  test("rejects writes through an external symlinked parent", async () => {
+    const root = await createTemporaryDirectory()
+    const outside = await createTemporaryDirectory()
+    await symlink(outside, path.join(root, "linked-parent"))
+    const context = await createContext(root, "yes")
+
+    const result = await executeTool("write_file", { path: "linked-parent/new.txt", content: "nope" }, context)
+
+    expect(result.isError).toBe(true)
+    expect(JSON.parse(result.output).error.code).toBe("path_outside_root")
+    expect(await Bun.file(path.join(outside, "new.txt")).exists()).toBe(false)
+  })
+
   test("does not expose the removed run_shell protocol name", async () => {
     const root = await createTemporaryDirectory()
     const context = await createContext(root, "yes")
@@ -269,6 +331,27 @@ describe("project tools", () => {
     expect(result.isError).toBe(true)
     expect(details).toEqual(["HIGH-RISK: rm -rf important"])
     expect(isDangerousShell("rm -rf important")).toBe(true)
+  })
+
+  test("blocks network-capable commands before execution when denied", async () => {
+    const root = await createTemporaryDirectory()
+    const details: string[] = []
+    const context: ToolContext = {
+      root,
+      logger,
+      permissions: {
+        confirm: async (_kind, detail) => {
+          details.push(detail)
+          return false
+        },
+      },
+    }
+
+    const result = await executeTool("run_command", { command: "curl https://example.test" }, context)
+
+    expect(result.isError).toBe(true)
+    expect(JSON.parse(result.output).error.code).toBe("permission_denied")
+    expect(details).toEqual(["HIGH-RISK: curl https://example.test"])
   })
 
   test("denies shell execution when no confirmer is configured", async () => {

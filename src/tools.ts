@@ -240,6 +240,7 @@ async function searchCodeTool(input: unknown, context: ToolContext): Promise<Too
   }
   const requestedPath = value.path ?? "."
   const target = await canonicalTarget(context.root, requestedPath, false)
+  const displayRoot = await realpath(context.root)
 
   const results: string[] = []
   await walk(target, async (file) => {
@@ -251,7 +252,7 @@ async function searchCodeTool(input: unknown, context: ToolContext): Promise<Too
     text.split("\n").forEach((line, index) => {
       if (results.length >= maximum || !expression.test(line)) return
       expression.lastIndex = 0
-      results.push(`${path.relative(context.root, file)}:${index + 1}: ${line}`)
+      results.push(`${path.relative(displayRoot, file)}:${index + 1}: ${line}`)
     })
   })
 

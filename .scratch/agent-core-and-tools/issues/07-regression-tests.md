@@ -43,3 +43,12 @@ Verification on the merged tree passed with API credentials unset where requeste
 - `git diff --check` — passed after the integration and note updates.
 
 ## Comments
+
+- Post-merge `code-review` (spec + standards axes) found four spec defects and one standards violation. Fixed in commit `92b9c52` on the integration branch:
+  - US49: `spawnShell` now escalates SIGTERM to SIGKILL after a 500 ms grace period on both timeout and cancellation, so a process that traps SIGTERM cannot hang the turn.
+  - US50: truncation detection compares decoded characters against the output budget instead of bytes against the raw chunk, so multibyte output is no longer falsely marked truncated.
+  - US28/US50: `read_file` appends a `[output truncated …]` marker when the 120,000-character bound cuts content.
+  - US52: the system prompt, `run_command` tool description, and shell permission detail all state that shell execution is not a sandbox and user approval is the control point.
+  - Standards: the custom `isRecord` helper was replaced with `Predicate.isObject` from Effect (the installed Effect version exposes `isObject`, not `isRecord`).
+  - The stale duplicate `docs/specs/agent-core-and-tools.md` was deleted; `.scratch/agent-core-and-tools/spec.md` is canonical.
+  - Regression tests added for the SIGTERM-trap timeout escalation and multibyte output; verification passed (61 tests, typecheck, build, CLI help, `git diff --check`).

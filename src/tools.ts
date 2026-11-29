@@ -307,14 +307,33 @@ async function runCommandTool(input: unknown, context: ToolContext): Promise<Too
   const approved = await context.permissions.confirm("shell", `${risk}: ${value.command}`)
   if (!approved) throw new PermissionDenied({ message: "User rejected the shell command." })
 
+  const startedAt = Date.now()
   await context.logger.info("shell command started", { length: value.command.length, risk })
   const result = await spawnShell(value.command, context.root, timeout)
+  const outcome = result.spawnError !== null
+    ? "spawn_error"
+    : result.timedOut
+      ? "timeout"
+      : result.exitCode === 0
+        ? "success"
+        : "failed"
+  await context.logger.info("shell command completed", {
+    outcome,
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+    outputTruncated: result.outputTruncated,
+    duration_ms: Date.now() - startedAt,
+  })
   const details = {
     stdout: result.stdout,
     stderr: result.stderr,
     exitCode: result.exitCode,
     timedOut: result.timedOut,
     outputTruncated: result.outputTruncated,
+  }
+  if (result.spawnError !== null) {
+    const error = new ToolExecutionError({ code: "command_spawn_failed", message: `Could not start shell command: ${result.spawnError}` })
+    return toToolResult(error, details)
   }
   if (result.timedOut) {
     const error = new ToolExecutionError({ code: "command_timeout", message: `Command timed out after ${timeout}ms.` })
@@ -333,6 +352,7 @@ type ShellResult = {
   exitCode: number | null
   timedOut: boolean
   outputTruncated: boolean
+  spawnError: string | null
 }
 
 async function spawnShell(command: string, cwd: string, timeout: number): Promise<ShellResult> {
@@ -382,6 +402,7 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
         exitCode: null,
         timedOut,
         outputTruncated,
+        spawnError: error.message,
       })
     })
     child.once("close", (code) => {
@@ -391,6 +412,7 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
         exitCode: code,
         timedOut,
         outputTruncated,
+        spawnError: null,
       })
     })
   })

@@ -344,6 +344,25 @@ describe("project tools", () => {
     expect(payload.stderr).toBe("")
   })
 
+  test("passes cancellation to a running shell command", async () => {
+    const root = await createTemporaryDirectory()
+    const controller = new AbortController()
+    const context = {
+      ...(await createContext(root, "yes")),
+      signal: controller.signal,
+    }
+
+    const resultPromise = executeTool("run_command", { command: "sleep 1" }, context)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    controller.abort()
+    const result = await resultPromise
+    const payload = JSON.parse(result.output)
+
+    expect(result.isError).toBe(true)
+    expect(payload.error.code).toBe("command_cancelled")
+    expect(payload.cancelled).toBe(true)
+  })
+
   test("rejects timeout values outside the positive 120000ms cap", async () => {
     const root = await createTemporaryDirectory()
     let confirmations = 0

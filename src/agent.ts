@@ -136,10 +136,12 @@ export class Agent {
 
     for (let step = 1; step <= this.dependencies.config.maxSteps; step++) {
       if (signal.aborted) {
+        await this.logCancellation(step)
         emit({ _tag: "Cancelled" })
         return
       }
 
+      const stepStartedAt = Date.now()
       await this.dependencies.logger.info("agent step started", {
         sessionID: this.dependencies.session.id,
         step,
@@ -155,12 +157,26 @@ export class Agent {
         )
       } catch (error) {
         if (signal.aborted) {
+          await this.logCancellation(step)
           emit({ _tag: "Cancelled" })
           return
         }
+        await this.dependencies.logger.error("agent step failed", {
+          sessionID: this.dependencies.session.id,
+          step,
+          outcome: "error",
+          duration_ms: Date.now() - stepStartedAt,
+          error: messageOf(error),
+        })
         throw new ModelError({ message: messageOf(error) })
       }
 
+      await this.dependencies.logger.info("agent step completed", {
+        sessionID: this.dependencies.session.id,
+        step,
+        stopReason: response.stop_reason ?? "missing",
+        duration_ms: Date.now() - stepStartedAt,
+      })
       this.dependencies.session.messages.push({ role: "assistant", content: response.content })
       await this.saveSession()
 
@@ -181,7 +197,7 @@ export class Agent {
         throw new ModelError({ message: explanation })
       }
       if (reason === "tool_use") {
-        const continued = await this.executeToolCalls(response.content, signal, emit)
+        const continued = await this.executeToolCalls(response.content, signal, emit, step)
         if (!continued) return
         continue
       }
@@ -203,6 +219,7 @@ export class Agent {
     content: Anthropic.ContentBlock[],
     signal: AbortSignal,
     emit: EmitEvent,
+    step: number,
   ): Promise<boolean> {
     const calls = content.filter(isToolUseBlock)
     if (calls.length === 0) {
@@ -214,24 +231,64 @@ export class Agent {
       root: this.dependencies.config.root,
       permissions: this.dependencies.permissions,
       logger: this.dependencies.logger,
+      signal,
     }
     for (const call of calls) {
       if (signal.aborted) {
+        await this.logCancellation(step)
         emit({ _tag: "Cancelled" })
         return false
       }
 
+      const toolStartedAt = Date.now()
+      await this.dependencies.logger.info("agent tool started", {
+        sessionID: this.dependencies.session.id,
+        step,
+        tool: call.name,
+        toolCallID: call.id,
+      })
       emit({ _tag: "ToolCall", id: call.id, name: call.name, input: call.input })
       let result: ToolExecutionResult
       try {
         result = await this.dependencies.executeTool(call.name, call.input, context)
       } catch (error) {
         if (signal.aborted) {
+          await this.logCancellation(step)
           emit({ _tag: "Cancelled" })
           return false
         }
+        await this.dependencies.logger.error("agent tool failed", {
+          sessionID: this.dependencies.session.id,
+          step,
+          tool: call.name,
+          toolCallID: call.id,
+          outcome: "error",
+          duration_ms: Date.now() - toolStartedAt,
+          error: messageOf(error),
+        })
         throw new ModelError({ message: `Tool ${call.name} failed: ${messageOf(error)}` })
       }
+      if (signal.aborted) {
+        await this.dependencies.logger.info("agent tool completed", {
+          sessionID: this.dependencies.session.id,
+          step,
+          tool: call.name,
+          toolCallID: call.id,
+          outcome: "cancelled",
+          duration_ms: Date.now() - toolStartedAt,
+        })
+        await this.logCancellation(step)
+        emit({ _tag: "Cancelled" })
+        return false
+      }
+      await this.dependencies.logger.info("agent tool completed", {
+        sessionID: this.dependencies.session.id,
+        step,
+        tool: call.name,
+        toolCallID: call.id,
+        outcome: result.isError ? "error" : "success",
+        duration_ms: Date.now() - toolStartedAt,
+      })
       emit({
         _tag: "ToolResult",
         id: call.id,
@@ -254,6 +311,13 @@ export class Agent {
     this.dependencies.session.messages.push({ role: "user", content: results })
     await this.saveSession()
     return true
+  }
+
+  private async logCancellation(step?: number): Promise<void> {
+    await this.dependencies.logger.info("agent turn cancelled", {
+      sessionID: this.dependencies.session.id,
+      ...(step === undefined ? {} : { step }),
+    })
   }
 
   private async saveSession(): Promise<void> {

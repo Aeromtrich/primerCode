@@ -346,6 +346,51 @@ describe("Agent turn", () => {
     expect(saveCalls).toBe(1)
     expect(saveProviderCalls).toBe(0)
   })
+
+  test("logs safe operational metadata for steps and tools", async () => {
+    const firstResponse = message([
+      { type: "tool_use", id: "tool-log", name: "read_file", input: { path: "secret.txt" }, caller: { type: "direct" } },
+    ], "tool_use")
+    const finalResponse = message([{ type: "text", text: "Sensitive file contents", citations: null }], "end_turn")
+    const entries: Array<{ message: string; fields?: Record<string, unknown> }> = []
+    const capture = async (message: string, fields?: Record<string, unknown>): Promise<void> => {
+      entries.push(fields === undefined ? { message } : { message, fields })
+    }
+    const captureLogger: Logger = {
+      debug: capture,
+      info: capture,
+      warn: capture,
+      error: capture,
+    }
+    let requests = 0
+    const agent = new Agent(createDependencies(createSession(), {
+      async stream() {
+        requests++
+        return requests === 1 ? firstResponse : finalResponse
+      },
+    }, async () => ({ output: "Sensitive file contents", isError: false }), async () => {}, {}, captureLogger))
+
+    await collect(agent.turn("inspect"))
+
+    expect(entries).toContainEqual({
+      message: "agent step started",
+      fields: expect.objectContaining({ step: 1 }),
+    })
+    expect(entries).toContainEqual({
+      message: "agent step completed",
+      fields: expect.objectContaining({ step: 1, stopReason: "tool_use", duration_ms: expect.any(Number) }),
+    })
+    expect(entries).toContainEqual({
+      message: "agent tool started",
+      fields: expect.objectContaining({ tool: "read_file", toolCallID: "tool-log" }),
+    })
+    expect(entries).toContainEqual({
+      message: "agent tool completed",
+      fields: expect.objectContaining({ tool: "read_file", outcome: "success", duration_ms: expect.any(Number) }),
+    })
+    expect(JSON.stringify(entries)).not.toContain("Sensitive file contents")
+    expect(JSON.stringify(entries)).not.toContain("secret.txt")
+  })
 })
 
 function message(content: Anthropic.ContentBlock[], stop_reason: Anthropic.Message["stop_reason"]): Anthropic.Message {
@@ -391,6 +436,7 @@ function createDependencies(
   executeTool: AgentDependencies["executeTool"],
   save: AgentDependencies["store"]["save"] = async () => {},
   options: { maxSteps?: number } = {},
+  testLogger: Logger = logger,
 ): AgentDependencies {
   const config: Config = {
     root: session.root,
@@ -405,7 +451,7 @@ function createDependencies(
     provider,
     store: { save },
     permissions: { confirm: async () => true },
-    logger,
+    logger: testLogger,
     session,
     executeTool,
   }

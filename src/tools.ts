@@ -11,6 +11,7 @@ export type ToolContext = {
   root: string
   permissions: Pick<PermissionService, "confirm">
   logger: Logger
+  signal?: AbortSignal
 }
 
 export type ToolExecutionResult = {
@@ -310,14 +311,16 @@ async function runCommandTool(input: unknown, context: ToolContext): Promise<Too
 
   const startedAt = Date.now()
   await context.logger.info("shell command started", { length: value.command.length, risk })
-  const result = await spawnShell(value.command, context.root, timeout)
+  const result = await spawnShell(value.command, context.root, timeout, context.signal)
   const outcome = result.spawnError !== null
     ? "spawn_error"
-    : result.timedOut
-      ? "timeout"
-      : result.exitCode === 0
-        ? "success"
-        : "failed"
+    : result.cancelled
+      ? "cancelled"
+      : result.timedOut
+        ? "timeout"
+        : result.exitCode === 0
+          ? "success"
+          : "failed"
   await context.logger.info("shell command completed", {
     outcome,
     exitCode: result.exitCode,
@@ -331,9 +334,14 @@ async function runCommandTool(input: unknown, context: ToolContext): Promise<Too
     exitCode: result.exitCode,
     timedOut: result.timedOut,
     outputTruncated: result.outputTruncated,
+    ...(result.cancelled ? { cancelled: true } : {}),
   }
   if (result.spawnError !== null) {
     const error = new ToolExecutionError({ code: "command_spawn_failed", message: `Could not start shell command: ${result.spawnError}` })
+    return toToolResult(error, details)
+  }
+  if (result.cancelled) {
+    const error = new ToolExecutionError({ code: "command_cancelled", message: "Command cancelled." })
     return toToolResult(error, details)
   }
   if (result.timedOut) {
@@ -352,11 +360,12 @@ type ShellResult = {
   stderr: string
   exitCode: number | null
   timedOut: boolean
+  cancelled: boolean
   outputTruncated: boolean
   spawnError: string | null
 }
 
-async function spawnShell(command: string, cwd: string, timeout: number): Promise<ShellResult> {
+async function spawnShell(command: string, cwd: string, timeout: number, signal?: AbortSignal): Promise<ShellResult> {
   return await new Promise((resolve) => {
     const environment = { ...process.env }
     for (const key of Object.keys(environment)) {
@@ -372,6 +381,7 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
     let size = 0
     let outputTruncated = false
     let timedOut = false
+    let cancelled = false
     let settled = false
     const append = (target: string[], chunk: Buffer) => {
       if (size >= 100_000) {
@@ -388,7 +398,12 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
       resolve(result)
+    }
+    const onAbort = () => {
+      cancelled = true
+      child.kill("SIGTERM")
     }
     child.stdout.on("data", (chunk: Buffer) => append(stdoutChunks, chunk))
     child.stderr.on("data", (chunk: Buffer) => append(stderrChunks, chunk))
@@ -402,6 +417,7 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
         stderr: `${stderrChunks.join("")}\n${error.message}`.trim(),
         exitCode: null,
         timedOut,
+        cancelled,
         outputTruncated,
         spawnError: error.message,
       })
@@ -412,10 +428,13 @@ async function spawnShell(command: string, cwd: string, timeout: number): Promis
         stderr: stderrChunks.join(""),
         exitCode: code,
         timedOut,
+        cancelled,
         outputTruncated,
         spawnError: null,
       })
     })
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
   })
 }
 

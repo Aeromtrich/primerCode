@@ -105,39 +105,47 @@ function createAgent(
 }
 
 async function runAgentTurn(agent: Agent, input: string) {
+  let renderedError = false
   try {
     await Effect.runPromise(
       Stream.runForEach(agent.turn(input), (event) =>
-        Effect.sync(() => renderAgentEvent(event)),
+        Effect.sync(() => {
+          if (event._tag === "Error") renderedError = true
+          renderAgentEvent(event)
+        }),
       ),
     )
   } catch (error) {
-    process.stdout.write(`\n[error] ${error instanceof Error ? error.message : String(error)}\n`)
+    if (!renderedError) {
+      process.stdout.write(`\n[error] ${error instanceof Error ? error.message : String(error)}\n`)
+    }
     process.stdout.write("The session was preserved. Fix the issue or use /retry.\n")
   }
 }
 
-function renderAgentEvent(event: AgentEvent): void {
+export function renderAgentEvent(event: AgentEvent, write: (text: string) => void = (text) => process.stdout.write(text)): void {
   switch (event._tag) {
     case "TextDelta":
-      process.stdout.write(event.text)
+      write(event.text)
       return
     case "ToolCall":
-      process.stdout.write(`\n[tool] ${event.name}\n`)
+      write(`\n[tool] ${event.name}\n`)
       return
     case "ToolResult":
-      process.stdout.write(`[tool ${event.isError ? "error" : "done"}] ${summarize(event.output)}\n`)
+      write(`[tool ${event.isError ? "error" : "done"}] ${summarize(event.output)}\n`)
       return
     case "Completed":
-      process.stdout.write("\n")
+      write("\n")
       return
     case "Paused":
-      process.stdout.write("\n[paused] The model paused this turn.\n")
+      write("\n[paused] The model paused this turn.\n")
       return
     case "Cancelled":
-      process.stdout.write("\n[interrupted] The current turn was cancelled. The session history was saved.\n")
+      write("\n[interrupted] The current turn was cancelled. The session history was saved.\n")
       return
     case "Error":
+      write(`\n[error] ${event.error.message}\n`)
+      return
     case "StepStarted":
       return
   }

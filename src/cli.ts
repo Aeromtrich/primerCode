@@ -1,13 +1,15 @@
 import { createInterface } from "node:readline/promises"
 import { stdin as input, stdout as output } from "node:process"
+import { Effect, Stream } from "effect"
 import type { Config } from "./config"
 import { createConfig } from "./config"
 import type { Logger } from "./logger"
 import { createLogger } from "./logger"
-import { Agent } from "./agent"
+import { Agent, type AgentEvent } from "./agent"
 import { PermissionService } from "./permissions"
 import { ClaudeProvider } from "./provider"
 import { SessionStore, type SessionFile } from "./storage"
+import { executeTool } from "./tools"
 
 export async function runCli(argv: string[]): Promise<void> {
   const options = parseArguments(argv)
@@ -91,16 +93,59 @@ function createAgent(
   permissions: PermissionService,
   session: SessionFile,
 ) {
-  return new Agent(config, new ClaudeProvider(config, logger), store, permissions, logger, session)
+  return new Agent({
+    config,
+    provider: new ClaudeProvider(config, logger),
+    store,
+    permissions,
+    logger,
+    session,
+    executeTool,
+  })
 }
 
 async function runAgentTurn(agent: Agent, input: string) {
   try {
-    await agent.run(input)
+    await Effect.runPromise(
+      Stream.runForEach(agent.turn(input), (event) =>
+        Effect.sync(() => renderAgentEvent(event)),
+      ),
+    )
   } catch (error) {
     process.stdout.write(`\n[error] ${error instanceof Error ? error.message : String(error)}\n`)
     process.stdout.write("The session was preserved. Fix the issue or use /retry.\n")
   }
+}
+
+function renderAgentEvent(event: AgentEvent): void {
+  switch (event._tag) {
+    case "TextDelta":
+      process.stdout.write(event.text)
+      return
+    case "ToolCall":
+      process.stdout.write(`\n[tool] ${event.name}\n`)
+      return
+    case "ToolResult":
+      process.stdout.write(`[tool ${event.isError ? "error" : "done"}] ${summarize(event.output)}\n`)
+      return
+    case "Completed":
+      process.stdout.write("\n")
+      return
+    case "Paused":
+      process.stdout.write("\n[paused] The model paused this turn.\n")
+      return
+    case "Cancelled":
+      process.stdout.write("\n[interrupted] The current turn was cancelled. The session history was saved.\n")
+      return
+    case "Error":
+    case "StepStarted":
+      return
+  }
+}
+
+function summarize(output: string): string {
+  const line = output.replace(/\s+/g, " ").trim()
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line
 }
 
 async function loadSession(store: SessionStore, config: Config, requestedID: string | undefined) {

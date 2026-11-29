@@ -1,6 +1,6 @@
 # Implement the Effect Agent turn loop
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 Blocked by: 01, 02, 03, 04
 Spec: ../spec.md
@@ -36,3 +36,13 @@ Connect user messages, the streaming Provider, Session history, tool execution, 
 Use Effect stream collection at the Agent seam with real typed Anthropic Message fixtures, fake Provider, temporary SessionStore, deterministic permissions, and silent logger.
 
 ## Comments
+
+## Answer
+
+Implemented in merge tip `7910c31`.
+
+- `Agent.turn` now exposes the Effect Stream seam, saves the user request, streams normalized text and tool events, persists complete assistant content, and continues multi-round turns through serial tool execution and batched `tool_result` messages.
+- Stop reasons, provider and session failures, cancellation, context exhaustion, tool errors, and the configured max-step limit now follow the typed Agent semantics without inventing model responses or hiding partial history.
+- The CLI consumes the Agent event stream for terminal rendering and cancellation; `test/agent.test.ts` covers text turns, tool round trips, stop reasons, failures, loop limits, cancellation, and saved history.
+
+Verification: `bun run typecheck` passed; `bun test` passed with 44 tests and 155 assertions; `bun run build` passed and bundled `dist/index.js`.

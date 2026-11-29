@@ -24,3 +24,4 @@ The initial frontier is ticket 01. A ticket is available when its `Status:` is n
 - Ticket 02 resolved at merge tip `74fb8eb`; strict tool schemas, structured failures, and the five-tool public registry are available to tickets 03 and 04. See [02-tool-protocol.md](./issues/02-tool-protocol.md).
 - Ticket 04 resolved at merge tip `c8f4a4d`; `run_command` now enforces shell confirmation, high-risk marking, bounded execution, filtered environment, and structured results. See [04-command-permissions.md](./issues/04-command-permissions.md).
 - Ticket 03 resolved at merge tip `92f6409`; file tools enforce UTF-8, line-range, approval, path, regular-file, and symlink boundaries. See [03-file-tools.md](./issues/03-file-tools.md).
+- Ticket 05 resolved at merge tip `7910c31`; the Agent now runs persisted, cancellable multi-round Effect turns with typed stop handling and tool-result round trips. See [05-agent-loop.md](./issues/05-agent-loop.md).

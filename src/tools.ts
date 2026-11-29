@@ -1,15 +1,15 @@
 import { spawn } from "node:child_process"
-import { access, lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
+import { access, lstat, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import Anthropic from "@anthropic-ai/sdk"
-import { Predicate, Schema } from "effect"
+import { Schema } from "effect"
 import type { Logger } from "./logger"
 import { PermissionService } from "./permissions"
 import { PermissionDenied, ToolExecutionError, ToolInputError, type ToolFailure } from "./errors"
 
 export type ToolContext = {
   root: string
-  permissions: PermissionService
+  permissions: Pick<PermissionService, "confirm">
   logger: Logger
 }
 
@@ -150,7 +150,11 @@ export async function executeTool(
     }
   } catch (error) {
     const failure = classifyToolFailure(error)
-    await context.logger.error("tool failed", { tool: name, code: failure.code, error: failure.message })
+    await context.logger.error("tool failed", {
+      tool: name,
+      code: "code" in failure ? failure.code : "permission_denied",
+      error: failure.message,
+    })
     return toToolResult(failure)
   }
 }
@@ -436,13 +440,13 @@ async function walk(target: string, visit: (file: string) => Promise<void>): Pro
   }
 }
 
-function decodeInput<S extends Schema.Schema.Any>(
+function decodeInput<S extends Schema.ConstraintDecoder<unknown>>(
   schema: S,
   input: unknown,
   keys: readonly string[],
   toolName: string,
-): Schema.Schema.Type<S> {
-  if (!Predicate.isRecord(input)) {
+): S["Type"] {
+  if (!isRecord(input)) {
     throw new ToolInputError({ code: "invalid_input", message: `${toolName} input must be an object` })
   }
   const unknownKeys = Object.keys(input).filter((key) => !keys.includes(key))
@@ -503,8 +507,12 @@ function toToolResult(failure: ToolFailure, details?: Record<string, unknown>): 
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null
+}
+
 function nodeErrorCode(error: unknown): string | undefined {
-  if (!Predicate.isRecord(error)) return undefined
+  if (!isRecord(error)) return undefined
   const code = error.code
   return typeof code === "string" ? code : undefined
 }

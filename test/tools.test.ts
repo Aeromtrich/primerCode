@@ -52,7 +52,7 @@ describe("project tools", () => {
   test("does not execute rejected dangerous shell commands", async () => {
     const root = await createTemporaryDirectory()
     const context = await createContext(root, "no")
-    const result = await executeTool("run_shell", { command: "rm -rf ./important" }, context)
+    const result = await executeTool("run_command", { command: "rm -rf ./important" }, context)
 
     expect(isDangerousShell("rm -rf ./important")).toBe(true)
     expect(result.isError).toBe(true)
